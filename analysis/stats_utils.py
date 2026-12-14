@@ -69,11 +69,24 @@ def km_truncated(entry, exit_, event, at=(7, 14, 30)):
     return out
 
 
-def perm_max_lag_corr(dx, dy, lags=range(0, 8), n_perm=500, rng=None):
+def perm_max_lag_corr(dx, dy, lags=range(0, 8), n_perm=500, rng=None, block=1):
     """Best |corr| over lags between dx(t-lag) and dy(t), with a permutation p-value that accounts for picking the
-    best lag (dx is shuffled, which breaks any lead/lag relation)."""
+    best lag (dx is shuffled, which breaks any lead/lag relation). block > 1 shuffles whole blocks of that length,
+    which keeps short-range autocorrelation (e.g. a weekly cycle) in the null instead of mistaking it for a lead."""
     rng = rng or np.random.default_rng(0)
     dx, dy = pd.Series(dx).reset_index(drop=True), pd.Series(dy).reset_index(drop=True)
+    if block > 1:
+        lag, c, _ = perm_max_lag_corr(dx, dy, lags, 0, rng)
+        if c != c: return lag, c, np.nan
+        cuts = [dx.values[i:i + block] for i in range(0, len(dx), block)]
+        hits = 0
+        for _ in range(n_perm):
+            order = rng.permutation(len(cuts))
+            xs = pd.Series(np.concatenate([cuts[i] for i in order]))
+            cs = [xs.shift(l).corr(dy) for l in lags]
+            cs = [abs(v) for v in cs if v == v]
+            if cs and max(cs) >= abs(c): hits += 1
+        return lag, c, (hits + 1) / (n_perm + 1)
     def best(x):
         cs = [(lag, x.shift(lag).corr(dy)) for lag in lags]
         cs = [c for c in cs if c[1] == c[1]]
