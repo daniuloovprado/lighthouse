@@ -235,6 +235,38 @@ def raw_games(ids, sleep=2, until=None, done=None):
     if done is not None: done.append(asked)
     return out
 
+def _created(g):
+    """Real creation time (epoch s) or None. Unused IDs answer with a placeholder game created in year 0001."""
+    c = g.get("created") or ""
+    if not c or c < "2000": return None
+    try: return datetime.fromisoformat(c.replace("Z", "+00:00")).timestamp()
+    except ValueError: return None
+
+def id_frontier(top, sleep=2):
+    """Newest real universe ID and the ID span of the last ~24 h. IDs are sequential in time, but Roblox sometimes
+    jumps millions of IDs at once (2026-12-12: from ~10,782.8M to 10,785M+), and a window anchored on the largest
+    ID we already know then samples only dead IDs. Probe 50 consecutive IDs at top + 100k * 2^k (up to ~50M ahead),
+    take the farthest probe with a real game, then binary-search between it and the next probe."""
+    def probe(u):
+        j = get("https://games.roblox.com/v1/games?universeIds=" + ",".join(str(u + i) for i in range(50)), tries=3)
+        time.sleep(sleep)
+        ts = sorted(t for t in (_created(g) for g in (j or {}).get("data", [])) if t)
+        return ts[len(ts) // 2] if ts else None
+    steps = [top + 100_000 * 2 ** k for k in range(10)]  # 100k .. 51.2M ahead; all probed, since a gap can sit between
+    hits = [u for u in steps if probe(u)]
+    good = max(hits, default=top)
+    bad = next((u for u in steps if u > good), good + 100_000)
+    while bad - good > 10_000:
+        mid = (good + bad) // 2
+        if probe(mid): good = mid
+        else: bad = mid
+    t_hi, t_lo = probe(max(good - 50, 0)), probe(max(good - 1_000_000, 0))
+    span = 500_000
+    if t_hi and t_lo and t_hi > t_lo:  # IDs per day near the frontier -> window = last ~24 h of IDs
+        span = int(min(max(1_000_000 / ((t_hi - t_lo) / 86400), 300_000), 5_000_000))
+    print(f"cohort: id frontier {good} (known top {top}), ~{span} ids/day", flush=True)
+    return good + 50, span
+
 def cohort(day):
     """Track every new game from (near) day 0, including the ones that never take off, so success rates per theme
     are not survivorship-biased. Discovery: (a) random sample of the newest universe IDs (IDs are sequential),
@@ -266,8 +298,11 @@ def cohort(day):
     import random
     top = max([int(u) for u in meta] + [int(u) for u in reg] + [0])
     n = int(os.environ.get("COHORT_SAMPLE") or 4000)
-    lo_id, hi_id = top - 400_000, top + 100_000
-    sample = random.sample(range(lo_id, hi_id), n) if top else []  # random order: a run cut short is still a random sample
+    lo_id = hi_id = 0
+    if top:
+        front, span = id_frontier(top)
+        lo_id, hi_id = front - span, front + 10_000
+    sample = random.sample(range(lo_id, hi_id), min(n, hi_id - lo_id)) if top else []  # random order: a run cut short is still a random sample
     done = []
     found = raw_games(sample, sleep=2, until=DEADLINE - 60, done=done)
     n = done[0] if done else 0  # ids actually probed (sets the sampling fraction)
@@ -283,14 +318,16 @@ def cohort(day):
                   "frac": n / (hi_id - lo_id)}  # sampling fraction of the ID range that day (for entry-rate estimates)
         kept += 1
     save("cohort/registry.json", reg)
-    created_in_range = sorted((g.get("created") or "") for g in found.values() if g.get("created"))
-    snap = {"at": NOW.isoformat(), "sample": {"n": n, "found": len(found), "kept": kept, "max_id": max(map(int, found), default=None),
+    real = {u: g for u, g in found.items() if _created(g)}  # placeholders (created 0001) are not games
+    created_in_range = sorted(g["created"] for g in real.values())
+    snap = {"at": NOW.isoformat(), "sample": {"n": n, "found": len(real), "answered": len(found), "kept": kept,
+                                              "max_id": max(map(int, real), default=None),
                                               "range": [lo_id, hi_id] if sample else None, "frac": n / (hi_id - lo_id) if sample else None,
                                               "created_min": created_in_range[0] if created_in_range else None,
                                               "created_max": created_in_range[-1] if created_in_range else None},
             "stats": {u: [g.get("visits"), g.get("playing"), g.get("favoritedCount"), g.get("updated")] for u, g in stats.items()}}
     save(f"cohort/{day}.json", snap)
-    print(f"cohort: sampled {n} ids, {len(found)} exist, {kept} new kept; registry {len(reg)}, tracked {len(stats)}", flush=True)
+    print(f"cohort: sampled {n} ids, {len(real)} real games, {kept} new kept; registry {len(reg)}, tracked {len(stats)}", flush=True)
     return snap
 
 def groups(day, cap=150):

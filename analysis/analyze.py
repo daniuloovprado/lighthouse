@@ -208,7 +208,7 @@ def cohort_games(reg, panel, tmap, success_vpd, min_launch_visits=20):
                "entry": entry, "group": r.get("ctype") == "Group",
                "group_members": math.log1p(groups.get(r.get("cid"), 0) or 0) if r.get("ctype") == "Group" else 0.0,
                "creator_prior": int(any(c == c and c < created[u] for c in creator_games.get(r.get("cid"), []))),
-               "updates_w1": g[g.age <= 7].updated.nunique()}
+               "updates_w1": g[g.age <= 7].updated.nunique(), "follow": g.age.max()}
         for name, thr in (("s", success_vpd), ("big", success_vpd * 10)):
             hit = g[g.vpd >= thr]
             row[f"t_{name}"], row[f"e_{name}"] = (hit.age.min(), 1) if len(hit) else (g.age.max(), 0)
@@ -224,7 +224,8 @@ def success_section(s, success_vpd, horizons=(7, 14, 30)):
     real = s[s.real_launch & ~s.prevalent_s]
     note = (f"{len(s)} jogos na coorte; {len(real)} lançamentos reais (amostra aleatória, nome e descrição próprios, "
             f"20+ visitas nos 3 primeiros dias); sucesso = {success_vpd:,} visitas/dia (grande = {success_vpd * 10:,}); "
-            "Kaplan-Meier com entrada atrasada; P encolhida = beta-binomial empírica")
+            "Kaplan-Meier com entrada atrasada; P14 = beta-binomial empírica só com lançamentos acompanhados 14 dias "
+            "(n14); tema com menos de 10 maduros usa o Kaplan-Meier (P14_src)")
     if len(real) < 30: return {"n": len(real)}, note + f" — poucos lançamentos reais ainda ({len(real)})"
     e = real.explode("themes")
     rows = []
@@ -236,14 +237,19 @@ def success_section(s, success_vpd, horizons=(7, 14, 30)):
             pk = km_truncated(g.entry, g[f"t_{nm}"].clip(lower=0), g[f"e_{nm}"], at=horizons)
             r.update({f"P_{nm}@{x}d": pk[x] for x in horizons})
         h = 14
-        done = (g.e_s.astype(bool) & (g.t_s <= h)) | (g.t_s >= h)
-        r["k14"], r["n14"] = int((g.e_s.astype(bool) & (g.t_s <= h)).sum()), int(done.sum())
+        # Only launches followed for the full 14 days. The old denominator also took early successes of games not yet
+        # 14 days old, so a theme with 2 fresh hits and nothing mature got P = 1.0.
+        mature = g.follow >= h
+        r["k14"], r["n14"] = int((mature & g.e_s.astype(bool) & (g.t_s <= h)).sum()), int(mature.sum())
         rows.append(r)
     km = pd.DataFrame(rows)
     if len(km):
         mask = km.theme != "TODOS"
         shr, a, b = eb_beta(km.loc[mask, "k14"], km.loc[mask, "n14"])
         km.loc[mask, "P14_shrunk"] = shr
+        km["P14_src"] = "maduros"
+        few = mask & (km.n14 < 10)  # too few mature launches: Kaplan-Meier (uses the censored ones) instead
+        km.loc[few, "P14_shrunk"], km.loc[few, "P14_src"] = km.loc[few, "P_s@14d"], "kaplan-meier"
         km = km.sort_values("P14_shrunk", ascending=False, na_position="last")
     out = {"km": km, "n": len(real), "events": int(real.e_s.sum())}
     try:
@@ -310,20 +316,35 @@ def supply_section(s, ccu, tmap, days=14):
 
 def monetization_section(ranks, ccu, tmap):
     if ranks.empty or ccu.empty: return None, "sem dados"
-    t0 = ranks.t.max() - pd.Timedelta("48h")
-    er = ranks[(ranks["sort"] == "top-earning") & (ranks.t >= t0)].groupby("u")["rank"].median()
-    c = ccu[ccu.t >= t0].groupby("u").ccu.median()
-    d = pd.DataFrame({"rank": er, "ccu": c}).dropna()
-    d = d[d.ccu > 0]
-    if len(d) < 20: return None, "poucos jogos no Top Earning com jogadores conhecidos"
-    b, a = np.polyfit(np.log(d.ccu), np.log(d["rank"]), 1)
-    d["resid"] = (a + b * np.log(d.ccu)) - np.log(d["rank"])  # >0: earns better than its size predicts
+    # One fit per day over the last 14 days, then each game's mean residual. A single 48 h window swung themes with
+    # few games (kaiju +0.48 -> +0.03 between two runs); the last 48 h stay as a separate column (trend).
+    t0 = ranks.t.max() - pd.Timedelta(days=14)
+    er = ranks[(ranks["sort"] == "top-earning") & (ranks.t >= t0)]
+    er = er.assign(day=er.t.dt.floor("D")).groupby(["day", "u"])["rank"].median()
+    cc = ccu[ccu.t >= t0]
+    cc = cc.assign(day=cc.t.dt.floor("D")).groupby(["day", "u"]).ccu.median()
+    dd = pd.DataFrame({"rank": er, "ccu": cc}).dropna()
+    dd = dd[dd.ccu > 0].reset_index()
+    parts, slopes = [], []
+    for day, g in dd.groupby("day"):
+        if len(g) < 20: continue
+        b, a = np.polyfit(np.log(g.ccu), np.log(g["rank"]), 1)
+        parts.append(g.assign(resid=(a + b * np.log(g.ccu)) - np.log(g["rank"])))  # >0: earns better than its size predicts
+        slopes.append(b)
+    if not parts: return None, "poucos jogos no Top Earning com jogadores conhecidos"
+    dd = pd.concat(parts)
+    recent = dd[dd.day >= dd.day.max() - pd.Timedelta(days=1)].groupby("u").resid.mean()
+    d = dd.groupby("u").agg(resid=("resid", "mean"), days=("day", "nunique"))
+    d["resid_48h"] = recent.reindex(d.index)
+    c0 = d.resid.mean()  # 0 = the typical Top Earning game (games seen on more days weigh more in the daily fits)
+    d["resid"], d["resid_48h"] = d.resid - c0, d.resid_48h - c0
+    b, n_days = float(np.mean(slopes)), dd.day.nunique()
     d["themes"] = d.index.map(lambda u: tmap.get(u, ["outros"]))
     e = d.explode("themes")
     rows = []
     for th, g in e.groupby("themes"):
         if len(g) < 2: continue
-        rows.append({"theme": th, "games": len(g), "efficiency": g.resid.mean(),
+        rows.append({"theme": th, "games": len(g), "efficiency": g.resid.mean(), "efficiency_48h": g.resid_48h.mean(),
                      "se": (g.resid.std(ddof=1) / math.sqrt(len(g))) if len(g) > 2 else d.resid.std()})
     res = pd.DataFrame(rows)
     res["efficiency_shrunk"], _, tau2m = eb_normal(res.efficiency, res.se, use=res.theme != "outros")
@@ -337,8 +358,9 @@ def monetization_section(ranks, ccu, tmap):
                 pr.append((th, len(lst), max(prices) if prices else 0, np.median(prices) if prices else 0))
         pp = pd.DataFrame(pr, columns=["theme", "n_passes", "max_price", "median_price"]).groupby("theme").median()
         res = res.merge(pp, left_on="theme", right_index=True, how="left")
-    note = (f"eficiência = log(ranking esperado pelo tamanho) − log(ranking real) no Top Earning (ajuste em {len(d)} jogos, "
-            f"inclinação {b:.2f}); >0 fatura acima do tamanho; passes = mediana por jogo do tema"
+    note = (f"eficiência = log(ranking esperado pelo tamanho) − log(ranking real) no Top Earning, ajuste diário em {n_days} dias "
+            f"({len(d)} jogos, inclinação média {b:.2f}), média por jogo; efficiency_48h = só os 2 últimos dias (tendência); "
+            ">0 fatura acima do tamanho; passes = mediana por jogo do tema"
             + ("; τ²≈0: diferenças entre temas ainda indistinguíveis de ruído" if tau2m == 0 else ""))
     return res.drop(res[res.theme == "outros"].index).sort_values("efficiency_shrunk", ascending=False), note
 
@@ -397,7 +419,11 @@ def leading(ccu_daily, ext):
         df = pd.concat([x.rename("x"), ccu_daily[th].rename("y")], axis=1).dropna()
         if len(df) < 8: continue
         dx, dy = np.log(df.x.clip(lower=1)).diff().dropna(), np.log(df.y.clip(lower=1)).diff().dropna()
-        lag, c, p = perm_max_lag_corr(dx, dy, rng=RNG)
+        if len(df) >= 14:  # remove the weekly cycle first: both series share it, and it showed up as a "7-day lead"
+            dx = dx - dx.groupby(dx.index.dayofweek).transform("mean")
+            dy = dy - dy.groupby(dy.index.dayofweek).transform("mean")
+        lags = range(0, max(2, min(8, len(dx) // 3)))  # a lag needs 2/3 of the series left to correlate
+        lag, c, p = perm_max_lag_corr(dx, dy, lags=lags, rng=RNG, block=7 if len(dx) >= 21 else 1)
         r = {"source": src, "theme": th, "n_days": len(df), "best_lag_days": lag, "corr": c, "p_perm": p, "granger_p": None}
         if len(df) >= 20:
             try:
@@ -413,14 +439,120 @@ def leading(ccu_daily, ext):
     if not rows: return None, "séries externas e do Roblox ainda não se sobrepõem por 8+ dias"
     res = pd.DataFrame(rows)
     res["q_fdr"] = bh_fdr(res.p_perm)
-    return res.sort_values("p_perm"), ("variações diárias em log; mediana das views dos vídeos do topo; p_perm = permutação que já desconta "
+    return res.sort_values("p_perm"), ("variações diárias em log, sem o ciclo semanal (14+ dias); mediana das views dos vídeos do topo; "
+                                       "lag máximo = 1/3 da série; p_perm = permutação (em blocos de 7 dias com 21+ dias) que já desconta "
                                        "a escolha do melhor lag; Granger com teste ADF, só com 20+ dias; q = FDR entre todos os pares")
 
 
+def trends_hourly(ccu, tmap):
+    """Hourly Google Trends (last 7 days) vs. the theme's summed CCU: VAR on hour-of-day-adjusted log differences,
+    Granger F-test in both directions, BH-FDR. Many more points than the daily series, so it can say something early."""
+    fs = sorted(glob.glob(os.path.join(DATA, "trends", "*.json")))
+    tr = jload(fs[-1], {}) if fs else {}
+    if tr.get("norm") != "per-query" or ccu.empty: return None, "sem Trends horário"
+    try:
+        from statsmodels.tsa.api import VAR
+    except ImportError:
+        return None, "statsmodels ausente"
+    rows = []
+    for geo, ser in (tr.get("series") or {}).items():
+        if "7-d" not in geo: continue
+        for th, sv in ser.items():
+            x = pd.Series(sv.get("raw") or [], index=pd.to_datetime(sv.get("t") or [], utc=True), dtype=float)
+            if len(x) < 100 or (x > 0).mean() < 0.8: continue
+            w = ccu[(ccu.t >= x.index.min()) & (ccu.t <= x.index.max())]
+            w = w[w.u.map(lambda u: th in tmap.get(u, []))]
+            pv = w.pivot_table(index="t", columns="u", values="ccu")
+            pv = pv.loc[:, pv.notna().mean() > 0.9].interpolate(limit=3)
+            if pv.shape[1] < 3: continue
+            d = pd.concat([np.log1p(x).rename("x"), np.log(pv.sum(axis=1)).rename("y")], axis=1).dropna()
+            if len(d) < 100: continue
+            for col in ("x", "y"): d[col] = d[col] - d[col].groupby(d.index.hour).transform("mean")
+            d = d.diff().dropna()
+            try:
+                m = VAR(d[["y", "x"]]).fit(maxlags=12, ic="aic")
+                if m.k_ar == 0: m = VAR(d[["y", "x"]]).fit(1)
+                rows.append({"geo": geo.split("|")[0], "theme": th, "hours": len(d), "games": pv.shape[1], "lag_h": m.k_ar,
+                             "p_trends_to_roblox": m.test_causality("y", ["x"], kind="f").pvalue,
+                             "p_roblox_to_trends": m.test_causality("x", ["y"], kind="f").pvalue})
+            except Exception: continue
+    if not rows: return None, "séries horárias curtas demais"
+    r = pd.DataFrame(rows)
+    r["q_trends_to_roblox"], r["q_roblox_to_trends"] = bh_fdr(r.p_trends_to_roblox), bh_fdr(r.p_roblox_to_trends)
+    return r.sort_values("p_trends_to_roblox"), ("Trends horário (7 dias) x jogadores do tema: VAR em diferenças de log sem o efeito da hora, "
+                                                 "lag por AIC até 12 h; Granger nas duas direções; q = FDR")
+
+
+def halves_persistence(ccu, tmap):
+    """Does growth persist? Split the period in two, rank themes (and games) by growth in each half, Spearman.
+    Returns (theme rho, game rho, per-game table with both halves) for the index weight and the persistent-games list."""
+    if ccu.empty or (ccu.t.max() - ccu.t.min()).days < 10: return None, None, None
+    from scipy.stats import norm, spearmanr
+    tmid = ccu.t.min() + (ccu.t.max() - ccu.t.min()) / 2
+    f = ccu[ccu.ccu >= 50].copy()  # day-of-week profile from the whole period (a half has only one of each weekday)
+    f["y"] = np.log(f.ccu)
+    f["y_dm"] = f.y - f.groupby("u").y.transform("mean")
+    f["y_adj"] = f.y - f.t.dt.hour.map(f.groupby(f.t.dt.hour).y_dm.mean())
+    dow = (f.y_adj - f.groupby("u").y_adj.transform("mean")).groupby(f.t.dt.dayofweek).mean()
+    def half(df):
+        df = df[df.ccu >= 50].copy()
+        df["y"] = np.log(df.ccu)
+        df["y_dm"] = df.y - df.groupby("u").y.transform("mean")
+        df["y_adj"] = df.y - df.t.dt.hour.map(df.groupby(df.t.dt.hour).y_dm.mean()) - df.t.dt.dayofweek.map(dow)
+        df["days"] = (df.t - df.t.min()).dt.total_seconds() / 86400
+        out = {}
+        for u, g in df.groupby("u"):
+            if len(g) < 48 or g.days.max() - g.days.min() < 3: continue
+            x, y = g.days.values, g.y_adj.values
+            b, a = np.polyfit(x, y, 1)
+            r = y - (a + b * x)
+            rho = min(max(np.corrcoef(r[:-1], r[1:])[0, 1], 0), 0.95) if len(r) > 3 else 0.0
+            se = math.sqrt((r ** 2).sum() / (len(r) - 2) / ((x - x.mean()) ** 2).sum()) * math.sqrt((1 + rho) / (1 - rho))  # AR(1)
+            out[u] = (b, se, g.ccu.iloc[-48:].mean())
+        d = pd.DataFrame(out, index=["b", "se", "ccu"]).T
+        lo, hi = d.b.quantile([0.05, 0.95])
+        d["ex"] = d.b - d.b.clip(lo, hi).mean()  # vs. market (mean of winsorized slopes)
+        return d
+    h1, h2 = half(ccu[ccu.t < tmid]), half(ccu[ccu.t >= tmid])
+    j = h1.join(h2, lsuffix="1", rsuffix="2", how="inner")
+    if len(j) < 30: return None, None, None
+    rho_g = spearmanr(j.ex1, j.ex2)[0]
+    e = j.assign(themes=j.index.map(lambda u: tmap.get(u, ["outros"]))).explode("themes")
+    m = e.groupby("themes").agg(m1=("ex1", "mean"), m2=("ex2", "mean"), n=("ex1", "size"))
+    m = m[(m.n >= 5) & (m.index != "outros")]
+    rho_t = tuple(spearmanr(m.m1, m.m2)) if len(m) >= 6 else None  # (rho, p)
+    j["p"] = np.maximum(norm.sf(j.ex1 / j.se1), norm.sf(j.ex2 / j.se2))  # above market in BOTH halves
+    j["q"] = bh_fdr(j.p)
+    return rho_t, rho_g, j
+
+
+def persistent_games(j, tmap, meta, names, q_max=0.25, min_ccu=300):
+    """Games above the market in both halves (growth persists per game, not per theme)."""
+    if j is None: return None, "precisa de 10+ dias"
+    d = j[(j.q < q_max) & (j.ccu2 >= min_ccu)].copy()
+    cand = j[(j.ex1 > 0) & (j.ex2 > 0) & (j.ccu2 >= 3000)].copy()
+    d["status"], cand["status"] = "confirmado", "candidato"
+    d = pd.concat([d, cand.drop(index=d.index, errors="ignore").sort_values("ex2", ascending=False).head(15)])
+    if d.empty: return None, "nenhum jogo"
+    m = lambda u: meta.get(str(u)) or {}
+    d["name"] = [(m(u).get("n") or names.get(u) or "")[:45] for u in d.index]
+    d["created"] = [(m(u).get("created") or "")[:10] for u in d.index]
+    d["theme"] = [",".join(tmap.get(u, ["outros"])) for u in d.index]
+    d["half1_pct_day"], d["half2_pct_day"] = np.expm1(d.ex1) * 100, np.expm1(d.ex2) * 100
+    d = d.reset_index().rename(columns={"index": "u", "ccu2": "ccu"})
+    return d[["status", "name", "theme", "created", "ccu", "half1_pct_day", "half2_pct_day", "q", "u"]], (
+        f"crescimento vs. mercado em cada metade do período (efeito da hora removido; erro-padrão corrigido por autocorrelação AR(1)); "
+        f"confirmado = acima do mercado nas duas metades com q < {q_max} (FDR) e {min_ccu}+ jogadores; "
+        "candidato = acima nas duas, 3.000+ jogadores, sem significância (parte é ruído)")
+
+
 # ------------------------------------------------------------------ 6. opportunity
-def opportunity(gr, succ, sup, mon, ext):
+def opportunity(gr, succ, sup, mon, ext, rho_t=None, min_games=10):
     if gr is None: return None, "precisa da seção de crescimento"
     df = gr.set_index("theme")[["vs_market_shrunk", "games"]].astype(float).copy()
+    df = df[df.games >= min_games]  # 5 games put "anomaly" in 1st place on 2026-12-14
+    # theme growth without persistence is noise: it enters only when theme ranks agree between halves (rho >= 0.3, p < 0.05)
+    w_growth = 1.0 if (rho_t is not None and rho_t[0] >= 0.3 and rho_t[1] < 0.05) else 0.0
     if succ and "km" in succ and "P14_shrunk" in succ["km"]:
         df["p_success14"] = succ["km"].set_index("theme").P14_shrunk.reindex(df.index)
     if sup is not None:
@@ -435,10 +567,12 @@ def opportunity(gr, succ, sup, mon, ext):
     zs = lambda c: zscore(np.log1p(df[c].astype(float)) if c in ("youtube", "tiktok", "demand_per_supply") else df[c]).fillna(0) if c in df else 0
     # a source enters only if it separates 3+ themes (Trends anchored on "roblox" is 0 for most niche themes)
     ext_z = [zs(c) for c in ("youtube", "tiktok", "trends") if c in df and (df[c].fillna(0) > 0).sum() > 2]
-    df["index"] = (1.5 * zs("p_success14") + zs("vs_market_shrunk") + (0.5 * sum(ext_z) / len(ext_z) if ext_z else 0)
+    df["index"] = (1.5 * zs("p_success14") + w_growth * zs("vs_market_shrunk") + (0.5 * sum(ext_z) / len(ext_z) if ext_z else 0)
                    + zs("demand_per_supply") + 0.5 * zs("money"))
     df = df.drop(index="outros", errors="ignore").sort_values("index", ascending=False)
-    return df.reset_index(), ("índice = 1,5×P(sucesso 14d) + crescimento encolhido + 0,5×média(YouTube, TikTok, Trends) "
+    rt = "n/d" if rho_t is None else f"{rho_t[0]:.2f}, p = {rho_t[1]:.2f}"
+    return df.reset_index(), (f"temas com {min_games}+ jogos; peso do crescimento = {w_growth:g} (ρ entre metades = {rt}; entra só com ρ ≥ 0,3 e p < 0,05). "
+                              "índice = 1,5×P(sucesso 14d) + peso×crescimento encolhido + 0,5×média(YouTube, TikTok, Trends) "
                               "+ demanda por unidade de oferta (log; sem coorte suficiente = jogadores do jogo mediano com 1K+, não a soma, que premia monopólios) + 0,5×monetização (tudo em z; fonte ausente = média). "
                               "Usar a razão demanda/oferta em vez de 'menos oferta' evita premiar tema só por ser pequeno. "
                               "Pesos são hipótese até o backtest validar.")
@@ -600,7 +734,7 @@ def main():
     sv, note = success_section(sg, a.success_vpd)
     md += ["\n## 3. Sucesso de jogos novos (coorte aleatória)\n", f"_{note}_\n\n"]
     if sv and "km" in sv:
-        md += [f"Eventos de sucesso: {sv['events']}\n\n", fmt(sv["km"], ["theme", "launches", "P14_shrunk", "k14", "n14", "P_s@7d", "P_s@14d", "P_s@30d", "P_big@30d"])]
+        md += [f"Eventos de sucesso: {sv['events']}\n\n", fmt(sv["km"], ["theme", "launches", "P14_shrunk", "P14_src", "k14", "n14", "P_s@7d", "P_s@14d", "P_s@30d", "P_big@30d"])]
         if "cox" in sv: md += ["\nCox (chegar ao sucesso), com confundidores:\n\n", fmt(sv["cox"])]
         elif "cox_err" in sv: md += [f"\n_Cox não ajustado: {sv['cox_err']}_\n"]
         out["success"] = {"km": sv["km"].to_dict("records"), "events": sv["events"]}
@@ -620,7 +754,18 @@ def main():
     md += ["\n## 5. Sinais antecedentes\n", f"_{note}_\n\n", fmt(ld)]
     out["leading"] = ld.to_dict("records") if ld is not None else note
 
-    op, note = opportunity(gr, sv, sup, mon, ext)
+    th_, note = trends_hourly(ccu, tmap)
+    md += ["\n_Trends horário:_ " + f"_{note}_\n\n", fmt(th_)]
+    out["trends_hourly"] = th_.to_dict("records") if th_ is not None else note
+
+    rho_t, rho_g, halves = halves_persistence(ccu, tmap)
+    pg, note = persistent_games(halves, tmap, meta, names)
+    pers = ("ρ entre metades: temas " + ("n/d" if rho_t is None else f"{rho_t[0]:.2f} (p = {rho_t[1]:.2f})") + ", jogos "
+            + ("n/d" if rho_g is None else f"{rho_g:.2f}") + ". ")
+    md += ["\n## 5b. Jogos com crescimento persistente\n", f"_{pers}{note}_\n\n", fmt(pg, n=40)]
+    out["persistence"] = {"rho_themes": rho_t[0] if rho_t else None, "p_themes": rho_t[1] if rho_t else None, "rho_games": rho_g, "games": pg.to_dict("records") if pg is not None else note}
+
+    op, note = opportunity(gr, sv, sup, mon, ext, rho_t)
     md += ["\n## 6. Índice de oportunidade\n", f"_{note}_\n\n", fmt(op)]
     out["opportunity"] = op.to_dict("records") if op is not None else note
 
